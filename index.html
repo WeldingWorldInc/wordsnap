@@ -129,7 +129,15 @@ if(!state.uiV2){state.streak=0;state.uiV2=true}
 function save(){writeStore(KEY,state)}
 const wc=$("wordCircle"),choices=$("choices"),review=$("review"),app=$("app");
 let words=FALLBACK_WORDS, pendingWords=null, current=null, locked=false, hadMiss=false, drag=null, offset={x:0,y:0};
-let lastIds=[], audioEpoch=0, activeAudio=null, highlightTimers=[];
+// Remember recently displayed words across refreshes and reopened tabs.
+const RECENT_LIMIT=24;
+let lastIds=Array.isArray(state.recentWordIds)?[...new Set(state.recentWordIds.filter(id=>typeof id==="string"))].slice(-RECENT_LIMIT):[];
+let audioEpoch=0, activeAudio=null, activeUtterance=null, highlightTimers=[], cancelTimers=[];
+function randomIndex(n){
+ if(n<=1)return 0;
+ try{const array=new Uint32Array(1);crypto.getRandomValues(array);return Math.floor(array[0]/4294967296*n)}
+ catch{return Math.floor(Math.random()*n)}
+}
 const cached=readStore(CACHE);
 if(cached&&Array.isArray(cached.words)&&cached.words.length&&cached.words.every(validWord)&&cached.words.every(w=>w.category!=="All Career Skills"))words=cached.words;
 function validWord(w){return w&&typeof w.id==="string"&&typeof w.word==="string"&&w.word.trim()&&typeof w.def==="string"&&w.def.trim()&&typeof w.wrong==="string"&&w.wrong.trim()&&w.def!==w.wrong}
@@ -153,7 +161,10 @@ function updateLevels(){
 }
 function selectWord(){
  const list=pool();if(!list.length)return null;
- const fresh=list.filter(w=>!lastIds.includes(w.id));const candidates=fresh.length?fresh:list;
+ // If every candidate is recent, still exclude the most recently displayed word.
+ const fresh=list.filter(w=>!lastIds.includes(w.id));
+ const nonLast=list.filter(w=>w.id!==lastIds.at(-1));
+ const candidates=fresh.length?fresh:(nonLast.length?nonLast:list);
  const now=Date.now();
  const due=candidates.filter(w=>(state.progress[w.id]?.due||0)<=now);
  const ready=due.length?due:candidates;
@@ -161,14 +172,14 @@ function selectWord(){
  if(!weighted.length){weighted=ready.filter(w=>!state.progress[w.id]?.seen)}
  if(!weighted.length)weighted=ready;
  if(!due.length)weighted=[...weighted].sort((a,b)=>(state.progress[a.id]?.due||0)-(state.progress[b.id]?.due||0)).slice(0,Math.min(15,weighted.length));
- return weighted[Math.floor(Math.random()*weighted.length)];
+ return weighted[randomIndex(weighted.length)];
 }
 function applyPending(){if(pendingWords){words=pendingWords;pendingWords=null}}
 function resetPosition(){drag=null;offset={x:0,y:0};wc.classList.remove("dragging","correct");wc.style.transform="";document.querySelectorAll(".choice").forEach(c=>c.classList.remove("hot"))}
 function render(){
  stopAudio();applyPending();categoryUI();updateLevels();locked=false;hadMiss=false;resetPosition();
  current=selectWord();if(!current){$("wordText").textContent="No words";return}
- lastIds.push(current.id);if(lastIds.length>12)lastIds.shift();
+ lastIds=lastIds.filter(id=>id!==current.id);lastIds.push(current.id);lastIds=lastIds.slice(-RECENT_LIMIT);state.recentWordIds=[...lastIds];
  $("wordText").textContent=current.word;
  wc.classList.toggle("long",current.word.length>9&&current.word.length<=13);wc.classList.toggle("xlong",current.word.length>13);
  choices.replaceChildren();
@@ -216,10 +227,33 @@ $("categorySelect").addEventListener("change",e=>{if(!locked){state.category=e.t
 $("skip").addEventListener("click",()=>{if(!locked)render()});
 function clearHighlights(){document.querySelectorAll(".read-token.active").forEach(n=>n.classList.remove("active"))}
 function clearTimers(){highlightTimers.forEach(clearTimeout);highlightTimers=[]}
-function stopAudio(){audioEpoch++;clearTimers();clearHighlights();if(activeAudio){activeAudio.pause();activeAudio=null}if("speechSynthesis" in window){try{speechSynthesis.cancel()}catch{}}}
+function clearCancelTimers(){cancelTimers.forEach(clearTimeout);cancelTimers=[]}
+function cancelNativeSpeech(){
+ if(!("speechSynthesis" in window))return;
+ const synth=window.speechSynthesis;
+ // iOS can continue speaking after a single cancel. Pause first, clear the queue,
+ // and keep the previous narration stopped until a new user-requested sound.
+ try{if(synth.speaking||synth.pending)synth.pause()}catch{}
+ try{synth.cancel()}catch{}
+ try{if(synth.speaking||synth.pending)synth.pause()}catch{}
+}
+function stopAudio(){
+ const token=++audioEpoch;clearTimers();clearCancelTimers();clearHighlights();
+ if(activeUtterance){activeUtterance.onstart=null;activeUtterance.onboundary=null;activeUtterance.onend=null;activeUtterance.onerror=null;activeUtterance=null}
+ if(activeAudio){try{activeAudio.pause();activeAudio.currentTime=0}catch{}activeAudio=null}
+ cancelNativeSpeech();
+ // A delayed native callback must never cancel newer playback.
+ for(const delay of [30,120,350])cancelTimers.push(setTimeout(()=>{if(token===audioEpoch)cancelNativeSpeech()},delay));
+}
+function startUtterance(u,token){
+ if(token!==audioEpoch)return false;
+ clearCancelTimers();activeUtterance=u;
+ try{if(speechSynthesis.paused)speechSynthesis.resume();speechSynthesis.speak(u);return true}
+ catch{activeUtterance=null;return false}
+}
 function voice(){const voices=window.speechSynthesis?.getVoices()||[];return voices.find(v=>v.lang==="en-US"&&/Google/i.test(v.name))||voices.find(v=>v.lang==="en-US"&&/Samantha|Alex|Microsoft/i.test(v.name))||voices.find(v=>v.lang==="en-US")||voices.find(v=>v.lang.startsWith("en"))||null}
 function utterance(text){const u=new SpeechSynthesisUtterance(text);u.lang="en-US";u.rate=.85;const v=voice();if(v)u.voice=v;return u}
-function speakSimple(text){stopAudio();if("speechSynthesis" in window){try{speechSynthesis.speak(utterance(text))}catch{}}}
+function speakSimple(text){stopAudio();if("speechSynthesis" in window){const token=audioEpoch;try{const u=utterance(text);u.onend=u.onerror=()=>{if(token===audioEpoch)activeUtterance=null};startUtterance(u,token)}catch{}}}
 function speakWord(w){if(!w.audio){speakSimple(w.word.toLowerCase());return}stopAudio();const token=audioEpoch;const a=new Audio(w.audio);activeAudio=a;a.play().catch(()=>{if(token===audioEpoch)speakSimple(w.word.toLowerCase())})}
 function tokenize(el,text){el.replaceChildren();const spans=[];const str=String(text||"");for(const m of str.matchAll(/\S+|\s+/gu)){if(/^\s+$/u.test(m[0]))el.append(document.createTextNode(m[0]));else{const n=document.createElement("span");n.className="read-token";n.textContent=m[0];el.append(n);spans.push({node:n,start:m.index,end:m.index+m[0].length})}}return {text:str,spans}}
 function highlight(span){clearHighlights();if(span)span.node.classList.add("active")}
@@ -238,19 +272,27 @@ function readReview(){
  const parts=[$("resultTitle"),$("learnWord"),$("definitionLabel"),$("learnDef")];
  if(current.sentence)parts.push($("exampleLabel"),$("learnSentence"));
  if(current.bridge)parts.push($("memoryLabel"),$("memoryBridge"));
- const all=[];let text="";
- parts.forEach(el=>{const raw=el.textContent,spoken=el.id==="learnWord"?raw.toLowerCase():raw;if(text)text+=/[.!?]$/.test(text)?" ":". ";const start=text.length;const item=tokenize(el,raw);for(const s of item.spans)all.push({...s,start:s.start+start,end:s.end+start});text+=spoken});
- // One utterance starts inside the answer gesture, avoiding iOS queued playback restrictions.
- const u=utterance(text);let usedBoundary=false;
+ // Speak one short section at a time; never enqueue the rest of a review.
+ const sections=parts.map(el=>{const raw=el.textContent,item=tokenize(el,raw);return {text:el.id==="learnWord"?raw.toLowerCase():raw,spans:item.spans}}).filter(p=>p.text.trim());
  $("readStatus").textContent="Reading review…";$("replay").textContent="Stop audio";
- u.onstart=()=>{if(token!==audioEpoch)return;highlight(all[0]);const total=all.length;all.forEach((s,i)=>{highlightTimers.push(setTimeout(()=>{if(token===audioEpoch&&!usedBoundary)highlight(s)},i*530))})};
- u.onboundary=e=>{if(token!==audioEpoch)return;usedBoundary=true;clearTimers();const s=all.find(z=>e.charIndex>=z.start&&e.charIndex<z.end);if(s)highlight(s)};
- function finish(error){if(token!==audioEpoch)return;clearTimers();clearHighlights();$("replay").textContent="Replay audio";$("readStatus").textContent=error?"Audio unavailable. Tap Replay audio.":"Review complete. Continue when ready."}
- u.onend=()=>finish(false);u.onerror=()=>finish(true);
- try{speechSynthesis.speak(u)}catch{finish(true)}
+ function finish(error){if(token!==audioEpoch||review.hidden)return;activeUtterance=null;clearTimers();clearHighlights();$("replay").textContent="Replay audio";$("readStatus").textContent=error?"Audio unavailable. Tap Replay audio.":"Review complete. Continue when ready."}
+ function speakSection(i){
+  if(token!==audioEpoch||review.hidden)return;
+  if(i>=sections.length){finish(false);return}
+  const section=sections[i],u=utterance(section.text);let usedBoundary=false;
+  const live=()=>token===audioEpoch&&!review.hidden&&activeUtterance===u;
+  u.onstart=()=>{if(!live())return;highlight(section.spans[0]);section.spans.forEach((s,j)=>{highlightTimers.push(setTimeout(()=>{if(live()&&!usedBoundary)highlight(s)},j*530))})};
+  u.onboundary=e=>{if(!live())return;usedBoundary=true;clearTimers();const s=section.spans.find(z=>e.charIndex>=z.start&&e.charIndex<z.end);if(s)highlight(s)};
+  u.onend=()=>{if(!live())return;clearTimers();clearHighlights();activeUtterance=null;speakSection(i+1)};
+  u.onerror=()=>{if(live())finish(true)};
+  if(!startUtterance(u,token))finish(true);
+ }
+ speakSection(0);
 }
 $("replay").addEventListener("click",()=>{if($("replay").textContent==="Stop audio"){stopAudio();$("replay").textContent="Replay audio";$("readStatus").textContent="Audio stopped. Continue when ready."}else readReview()});
 $("next").addEventListener("click",()=>{stopAudio();review.hidden=true;app.inert=false;render();$("wordSound").focus({preventScroll:true})});
+window.addEventListener("pagehide",stopAudio);
+document.addEventListener("visibilitychange",()=>{if(document.hidden){stopAudio();if(!review.hidden){$("replay").textContent="Replay audio";$("readStatus").textContent="Audio stopped. Continue when ready."}}});
 function normalized(item){return {id:String(item.id||"").trim(),word:String(item.word||"").trim().toUpperCase(),category:String(item.category||"Articulate English").trim(),level:String(item.level||"").trim().toLowerCase(),ipa:String(item.ipa||"").trim(),def:String(item.definition||"").trim(),wrong:String(item.wrong_definition||"").trim(),sentence:String(item.example||"").trim(),bridge:String(item.memory_bridge||"").trim(),audio:String(item.audio_url||"").trim()}}
 function status(text,offline){$("sourceText").textContent=text;$("source").classList.toggle("offline",offline)}
 async function loadLibrary(){
